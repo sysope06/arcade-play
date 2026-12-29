@@ -156,6 +156,7 @@ GA.series = (() => {
   function update(fn) { const d = read(); fn(d); return GA.storage.save(GA.SERIES_KEY, d); }
   return {
     setting: id => read().settings[id] !== false,
+    choice: id => read().settings[id],   // まだ選んでいなければ undefined
     setSetting: (id, value) => update(d => { d.settings[id] = value; }),
     summaries: () => read().games,
     setSummary: (gameId, text) => update(d => { if (text) d.games[gameId] = { text, at: Date.now() }; else delete d.games[gameId]; }),
@@ -268,9 +269,9 @@ GA.ui = (() => {
 window.GA = window.GA || {};
 GA.GAMES = [
   { id: 'rpg_crown_labyrinth', name: 'CROWN LABYRINTH', sub: '王冠の迷宮', genre: 'アクションRPG',
-    desc: '迷宮で剣と魔法を集め、3つ首のドラゴンが守る4つの王冠を家に持ち帰る。面ごとに異変が起きる全8面', keys: 'キーボード（テンキー推奨）・タッチ', version: '0.14' },
+    desc: '迷宮で剣と魔法を集め、3つ首のドラゴンが守る4つの王冠を家に持ち帰る。面ごとに異変が起きる全8面', keys: 'キーボード（テンキー推奨）・タッチ', version: '0.15' },
   { id: 'pinball_dream_flipper', name: 'DREAM FLIPPER', sub: 'ドリームフリッパー', genre: 'ピンボール',
-    desc: '2台から選べる。からくり城（天守のパチンコ盤）と竜宮城（玉手箱の連チャン）。任務をこなしてマルチボール、下の段でそろえた備えで上の段が楽になる。台ごとの得点ランキングつき', keys: 'キーボード・タッチ', version: '0.14' },
+    desc: '2台から選べる。からくり城（天守のパチンコ盤）と竜宮城（玉手箱の連チャン）。任務をこなしてマルチボール、下の段でそろえた備えで上の段が楽になる。台ごとの得点ランキングつき', keys: 'キーボード・タッチ', version: '0.15' },
 ];
 </script>
 <script>

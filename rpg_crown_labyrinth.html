@@ -56,7 +56,7 @@ kbd { background: #1d2246; border: 1px solid var(--line); border-bottom-width: 3
 <style>
 /* タッチ操作（touch.js）。html.touch：表示中、tc-low：絵の下に置く、tc-side：絵の左右に置く、tc-tall：下に余裕がある */
 .tc { display: none; }
-#touchBtn[aria-pressed="true"] { border-color: var(--acc); color: var(--acc); }
+#padBtn[aria-pressed="true"], #touchBtn[aria-pressed="true"] { border-color: var(--acc); color: var(--acc); }
 html.touch, html.touch body { height: 100%; overflow: hidden; overscroll-behavior: none; touch-action: manipulation; }
 html.touch #app.wide { width: 100%; margin: 0; }
 html.touch #app .screen { padding: 0; border: none; border-radius: 0; background: none; box-shadow: none; }
@@ -90,11 +90,9 @@ html.touch .tc { display: flex; position: fixed; left: 0; right: 0; bottom: 0; h
 .tc-arrow.up { left: 42.5%; top: 1%; border-bottom-color: #aebcff; } .tc-arrow.down { left: 42.5%; bottom: 1%; border-top-color: #aebcff; }
 .tc-arrow.left { top: 42.5%; left: 1%; border-right-color: #aebcff; } .tc-arrow.right { top: 42.5%; right: 1%; border-left-color: #aebcff; }
 .tc-knob { position: absolute; inset: 33%; border-radius: 50%; background: #7a8ae0; opacity: .55; }
-.tc-pad[data-dir^="A"] .tc-knob, .tc-pad[data-dir^="N"] .tc-knob { opacity: 1; background: var(--acc); }
-.tc-pad[data-dir="ArrowUp"] .tc-knob { transform: translateY(-70%); } .tc-pad[data-dir="ArrowDown"] .tc-knob { transform: translateY(70%); }
-.tc-pad[data-dir="ArrowLeft"] .tc-knob { transform: translateX(-70%); } .tc-pad[data-dir="ArrowRight"] .tc-knob { transform: translateX(70%); }
-.tc-pad[data-dir="Numpad7"] .tc-knob { transform: translate(-50%, -50%); } .tc-pad[data-dir="Numpad9"] .tc-knob { transform: translate(50%, -50%); }
-.tc-pad[data-dir="Numpad1"] .tc-knob { transform: translate(-50%, 50%); } .tc-pad[data-dir="Numpad3"] .tc-knob { transform: translate(50%, 50%); }
+.tc-pad.live .tc-knob { opacity: 1; background: var(--acc); }
+.tc-pad[data-dir="ArrowUp"] .up { border-bottom-color: var(--acc); } .tc-pad[data-dir="ArrowDown"] .down { border-top-color: var(--acc); }
+.tc-pad[data-dir="ArrowLeft"] .left { border-right-color: var(--acc); } .tc-pad[data-dir="ArrowRight"] .right { border-left-color: var(--acc); }
 
 /* 絵の左右：左の列の上に小さいボタン、下の角に主な操作 */
 html.tc-side .tc { padding: 0; }
@@ -186,6 +184,7 @@ GA.series = (() => {
   function update(fn) { const d = read(); fn(d); return GA.storage.save(GA.SERIES_KEY, d); }
   return {
     setting: id => read().settings[id] !== false,
+    choice: id => read().settings[id],   // まだ選んでいなければ undefined
     setSetting: (id, value) => update(d => { d.settings[id] = value; }),
     summaries: () => read().games,
     setSummary: (gameId, text) => update(d => { if (text) d.games[gameId] = { text, at: Date.now() }; else delete d.games[gameId]; }),
@@ -329,15 +328,16 @@ GA.ui = (() => {
 //   unlock()  音の準備（iPad などは指を離したときでないと音を始められない）
 //   dirs()    8 なら斜めも使う、4 なら上下左右だけ
 //   padMode() 'hold'（押している間ずっと）か 'repeat'（一覧を選ぶときのように1つずつ）
+//   blocked(code) その向きが壁なら true（行き止まりで、指が寄っているほうの道へ曲がるため。省略可）
 //   tap(x,y)  絵の上を触ったとき（x・y は 0〜1）。押したことにするキーを返す（なければ null）
 window.GA = window.GA || {};
 GA.touch = (() => {
   const root = document.documentElement;
-  const TAP_MS = 90, HOLD_MS = 210, MIN_MS = 50;   // 1歩分の押し時間／続けて動き出すまで／短すぎるタップをゲームが見落とさない長さ
+  const TAP_MS = 90, HOLD_MS = 135, REPEAT_MS = 320, MIN_MS = 50;   // 1歩分の押し時間／続けて歩き出すまで／一覧で続けて動き出すまで／短すぎるタップをゲームが見落とさない長さ
   const ARROWS = ['ArrowRight', 'ArrowDown', 'ArrowLeft', 'ArrowUp'];
   const EIGHT = ['ArrowRight', 'Numpad3', 'ArrowDown', 'Numpad1', 'ArrowLeft', 'Numpad7', 'ArrowUp', 'Numpad9'];
   const KEYBOARD = /^(Key|Digit|Arrow|Numpad|Space|Enter|Shift|Slash|Escape|Backspace)/;
-  let opt = null, on = false, forced = false, box = null, toggle = null, sig = '', side = false;
+  let opt = null, on = false, forced = false, shut = false, box = null, toggle = null, sig = '', side = false;
   const zones = {};
 
   // ---------- キーの上げ下げ（同じキーを2本の指で押したときは、両方離れるまで押したまま） ----------
@@ -364,31 +364,45 @@ GA.touch = (() => {
 
   // 方向パッド：軽く触ると1歩だけ、触り続けると続けて動く。指をすべらせると向きが変わる
   let pad = null;
-  function padDir(e) {
-    const r = zones.pad.getBoundingClientRect(), x = e.clientX - r.left - r.width / 2, y = e.clientY - r.top - r.height / 2;
-    if (Math.hypot(x, y) < r.width * .11) return pad.code;   // 真ん中では今の向きのまま
+  function padPick() {   // 今の指の位置から向きを決める
+    const x = pad.x - pad.ox, y = pad.y - pad.oy, d = Math.hypot(x, y);
+    if (d < pad.r * .24) return pad.code;   // 真ん中では今の向きのまま
     const list = opt.dirs && opt.dirs() === 8 ? EIGHT : ARROWS, step = 360 / list.length, a = (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
-    const cur = list.indexOf(pad.code);
-    if (cur >= 0 && Math.abs((a - cur * step + 540) % 360 - 180) < step / 2 + 8) return pad.code;   // 境目で向きがふらつかないように
-    return list[Math.round(a / step) % list.length];
+    const cur = list.indexOf(pad.want);
+    if (cur < 0 || Math.abs((a - cur * step + 540) % 360 - 180) >= step / 2 + 8) pad.want = list[Math.round(a / step) % list.length];   // 境目で向きがふらつかないように
+    if (!opt.blocked || !opt.blocked(pad.want)) return pad.want;
+    // 行き止まりのとき、指が少しでもななめに寄っていれば、寄っているほうの道へ曲がる（まっすぐ押したときは壁を向く）
+    const h = x > 0 ? 'ArrowRight' : 'ArrowLeft', v = y > 0 ? 'ArrowDown' : 'ArrowUp', ways = Math.abs(x) > Math.abs(y) ? [[h, x], [v, y]] : [[v, y], [h, x]];
+    const way = ways.find(([c, n]) => c !== pad.want && Math.abs(n) > d * .32 && !opt.blocked(c));
+    return way ? way[0] : pad.want;
+  }
+  function padMove(x, y) {
+    pad.x = x; pad.y = y;
+    // 指が外へ行きすぎたら中心もついていく（反対へ切り返すときに、大きく戻さなくてよい）
+    const d = Math.hypot(x - pad.ox, y - pad.oy), over = d - pad.r * 1.15;
+    if (over > 0) { pad.ox += (x - pad.ox) / d * over; pad.oy += (y - pad.oy) / d * over; }
+    const k = Math.min(1, pad.r * .62 / Math.max(1, d));
+    zones.knob.style.transform = `translate(${(x - pad.ox) * k}px, ${(y - pad.oy) * k}px)`;
+    padTurn(padPick());
   }
   function padTurn(code) {
-    if (code === pad.code) return;
+    if (!code || code === pad.code) return;
     const first = !pad.code; clearTimeout(pad.t); if (pad.held) release(pad.code);
-    pad.code = code; pad.held = true; down(code); knob(code);
-    if (first || mode() === 'repeat') { const p = pad; settled(code, TAP_MS, () => { if (pad !== p || p.code !== code) return; if (p.held) release(code); p.held = false; p.t = setTimeout(padAgain, HOLD_MS - TAP_MS); }); }
+    pad.code = code; pad.held = true; down(code); zones.pad.dataset.dir = code;
+    if (first || mode() === 'repeat') { const p = pad; settled(code, TAP_MS, () => { if (pad !== p || p.code !== code) return; if (p.held) release(code); p.held = false; p.t = setTimeout(padAgain, (mode() === 'repeat' ? REPEAT_MS : HOLD_MS) - TAP_MS); }); }
   }
   const mode = () => opt.padMode ? opt.padMode() : 'hold';
   function padAgain() {
     pad.held = true; down(pad.code);
     if (mode() === 'repeat') pad.t = setTimeout(() => { release(pad.code); pad.held = false; pad.t = setTimeout(padAgain, 110); }, 50);
   }
-  function knob(code) { zones.pad.dataset.dir = code || ''; }
   function padStart(e) {
     if (pad) return;
-    pad = { id: e.pointerId, code: null, held: false, t: 0 };
-    fingers.set(e.pointerId, () => { const p = pad; pad = null; clearTimeout(p.t); if (p.held) up(p.code); knob(''); });
-    const c = padDir(e); if (c) padTurn(c);
+    const r = zones.pad.getBoundingClientRect();
+    pad = { id: e.pointerId, code: null, want: null, held: false, t: 0, r: r.width / 2, ox: r.left + r.width / 2, oy: r.top + r.height / 2 };
+    zones.pad.classList.add('live');
+    fingers.set(e.pointerId, () => { const p = pad; pad = null; clearTimeout(p.t); if (p.held) up(p.code); zones.pad.dataset.dir = ''; zones.pad.classList.remove('live'); zones.knob.style.transform = ''; });
+    padMove(e.clientX, e.clientY);
   }
 
   // ---------- 画面 ----------
@@ -398,7 +412,7 @@ GA.touch = (() => {
     for (const z of ['left', 'sub', 'right']) zones[z] = el('tc-' + z, box);
     zones.pad = el('tc-pad', zones.left);
     for (const d of ['up', 'right', 'down', 'left']) el('tc-arrow ' + d, zones.pad);
-    el('tc-knob', zones.pad);
+    zones.knob = el('tc-knob', zones.pad);
     box.addEventListener('pointerdown', e => {
       e.preventDefault();
       if (e.target.closest('.tc-pad')) { padStart(e); return; }
@@ -450,17 +464,17 @@ GA.touch = (() => {
     on = v; root.classList.toggle('touch', on); toggle.setAttribute('aria-pressed', String(on)); sig = '';
     if (on) { place(); refresh(); requestAnimationFrame(tick); }
   }
-  function tick() { if (!on) return; frame++; refresh(); requestAnimationFrame(tick); }
+  function tick() { if (!on) return; frame++; refresh(); if (pad) padTurn(padPick()); requestAnimationFrame(tick); }
 
   function init(o) {
     opt = o; build();
     toggle = document.createElement('button'); toggle.type = 'button'; toggle.className = 'navbtn'; toggle.id = 'touchBtn'; toggle.textContent = '👆 タッチ操作'; toggle.setAttribute('aria-pressed', 'false');
     document.querySelector('.topbar').appendChild(toggle);
-    toggle.addEventListener('click', () => { forced = !on; setOn(!on); toggle.blur(); });
+    toggle.addEventListener('click', () => { forced = !on; shut = on; setOn(!on); toggle.blur(); });
     // 指で触ったら出し、キーボードを使ったらしまう（ボタンで出したときは、しまわない）
-    addEventListener('pointerdown', e => { if (e.pointerType === 'touch' && !toggle.contains(e.target)) setOn(true); }, true);
-    addEventListener('keydown', e => { if (e.isTrusted && !forced && KEYBOARD.test(e.code)) setOn(false); });
-    addEventListener('pointermove', e => { if (pad && pad.id === e.pointerId) { const c = padDir(e); if (c) padTurn(c); } });
+    addEventListener('pointerdown', e => { if (e.pointerType === 'touch' && !toggle.contains(e.target) && !(shut && GA.gamepad.handheld)) setOn(true); }, true);
+    addEventListener('keydown', e => { if (e.isTrusted && !forced && !GA.gamepad.handheld && KEYBOARD.test(e.code)) setOn(false); });
+    addEventListener('pointermove', e => { if (pad && pad.id === e.pointerId) padMove(e.clientX, e.clientY); });
     for (const t of ['pointerup', 'pointercancel']) addEventListener(t, e => lift(e.pointerId));
     for (const t of ['pointerup', 'touchend']) addEventListener(t, () => { if (on && opt.unlock) opt.unlock(); });
     opt.canvas.addEventListener('pointerdown', e => {
@@ -473,9 +487,79 @@ GA.touch = (() => {
     addEventListener('resize', place);
     if (matchMedia('(pointer: coarse)').matches) setOn(true);
   }
-  // 画面の案内を、キーボードとタッチで出し分ける
-  const pick = (kb, tc) => on ? tc : kb;
-  return { init, pick, get on() { return on; } };
+  // 画面の案内を、キーボード・タッチ・ゲームパッドで出し分ける
+  const pick = (kb, tc, gp = kb) => on ? tc : GA.gamepad.active ? gp : kb;
+  return { init, pick, down, release, get on() { return on; } };
+})();
+</script>
+<script>
+// ゲームパッドと携帯ゲーム機（ROG ALLY など）の操作を、同じ意味のキー操作に変えてゲームへ渡す
+// 1. ゲームパッドとして見えるとき：Gamepad API で読む（十字キー・左スティックは矢印キー）
+// 2. 「デスクトップモード」で A・B がキーボードの Enter・Esc として届くとき：そのキーを読み替える（handheld。自動で判定し、上のバーで変えられる）
+// GA.gamepad.init({ buttons, keys, dirs })
+//   buttons() ボタン番号 → キー（0:A 1:B 2:X 3:Y 4:LB 5:RB 6:LT 7:RT 8:View 9:Menu）
+//   keys()    読み替え { 届いたキー: ゲームに渡すキー }
+//   dirs()    8 なら左スティックのななめも使う
+// ゲームの keydown・keyup は、e.code の代わりに GA.gamepad.code(e) を使う
+window.GA = window.GA || {};
+GA.gamepad = (() => {
+  let opt = null, handheld = false, used = false, btn = null, polling = false;
+  const pads = {}, sent = {};   // ボタン番号 → 押したことにしたキー／届いたキー → 読み替えたキー
+
+  // ROG ALLY らしさ：Windows・タッチ画面・16:9 で 1920×1080 以下・AMD の GPU。機種名はブラウザから読めないので推測になる
+  function looksHandheld() {
+    try {
+      if (!/Windows/.test(navigator.userAgent) || !(navigator.maxTouchPoints > 0)) return false;
+      const long = Math.max(screen.width, screen.height), short = Math.min(screen.width, screen.height);
+      if (long > 1920 || Math.abs(long / short - 16 / 9) > .02) return false;
+      const gl = document.createElement('canvas').getContext('webgl'), ext = gl && gl.getExtension('WEBGL_debug_renderer_info');
+      return !!ext && /AMD|Radeon/i.test(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL));
+    } catch (e) { return false; }
+  }
+  function code(e) {
+    if (!e.isTrusted || !handheld || !opt) return e.code;
+    if (e.type === 'keyup') { const c = sent[e.code] || e.code; delete sent[e.code]; return c; }
+    if (!sent[e.code]) sent[e.code] = opt.keys()[e.code] || e.code;   // 押している間は、画面が変わっても同じキーのまま
+    return sent[e.code];
+  }
+
+  function set(id, want) {
+    if (pads[id] === want || (pads[id] && want && !/^d/.test(id))) return;   // ボタンは、離すまで最初のキーのまま
+    if (pads[id]) GA.touch.release(pads[id]);
+    pads[id] = want; if (want) { used = true; GA.touch.down(want); }
+  }
+  function read() { try { return [...navigator.getGamepads()].filter(p => p && p.connected && p.mapping === 'standard'); } catch (e) { return []; } }   // 表示元が許していないと例外になる
+  const drop = () => { for (const id in pads) set(id, null); };
+  let stick = [0, 0];
+  function poll() {
+    const list = read();
+    if (!list.length) { drop(); polling = false; return; }
+    const map = opt.buttons(), hit = i => list.some(p => p.buttons[i] && (p.buttons[i].pressed || p.buttons[i].value > .5));
+    for (let i = 0; i < 10; i++) set('b' + i, hit(i) ? map[i] || null : null);
+    // 左スティック：倒し始めは深めに、戻しは浅めに見て、境目でふらつかないように
+    const p = list.find(q => Math.hypot(q.axes[0], q.axes[1]) > .3), x = p ? p.axes[0] : 0, y = p ? p.axes[1] : 0, diag = opt.dirs && opt.dirs() === 8;
+    const near = (v, other, was) => Math.abs(v) > (was ? .35 : .5) && (diag ? Math.abs(v) > Math.abs(other) * .42 : Math.abs(v) > Math.abs(other) * (was ? .8 : 1.25)) ? Math.sign(v) : 0;
+    stick = [near(x, y, stick[0]), near(y, x, stick[1])]; if (!diag && stick[0] && stick[1]) stick[Math.abs(x) > Math.abs(y) ? 1 : 0] = 0;
+    set('dl', hit(14) || stick[0] < 0 ? 'ArrowLeft' : null); set('dr', hit(15) || stick[0] > 0 ? 'ArrowRight' : null);
+    set('du', hit(12) || stick[1] < 0 ? 'ArrowUp' : null); set('dd', hit(13) || stick[1] > 0 ? 'ArrowDown' : null);
+    requestAnimationFrame(poll);
+  }
+  function start() { if (!polling && read().length) { polling = true; requestAnimationFrame(poll); } }
+
+  function init(o) {
+    opt = o;
+    const saved = GA.series.choice('handheld'), touchPC = /Windows/.test(navigator.userAgent) && navigator.maxTouchPoints > 0;
+    handheld = typeof saved === 'boolean' ? saved : looksHandheld();
+    if (touchPC || handheld) {
+      btn = document.createElement('button'); btn.type = 'button'; btn.className = 'navbtn'; btn.id = 'padBtn'; btn.textContent = '🎮 ゲーム機ボタン';
+      btn.title = 'ROG ALLY などの A・B ボタン（Enter・Esc として届く）で遊べるようにする'; btn.setAttribute('aria-pressed', String(handheld));
+      document.querySelector('.topbar').appendChild(btn);
+      btn.addEventListener('click', () => { handheld = !handheld; GA.series.setSetting('handheld', handheld); btn.setAttribute('aria-pressed', String(handheld)); btn.blur(); });
+    }
+    addEventListener('gamepadconnected', start); start();
+    addEventListener('blur', () => { for (const k in sent) delete sent[k]; });
+  }
+  return { init, code, get handheld() { return handheld; }, get active() { return handheld || used; } };
 })();
 </script>
 <script>
@@ -1124,7 +1208,7 @@ function afterStep(){
   else if(it.t==='sword'){if(!P.sword||P.burnt){P.sword=true;P.burnt=false;G.items.delete(idx(P.x,P.y));se('sword');msg('剣を手に入れた！ これで魔物と戦える',4000)}}
   else if(it.t==='cross'&&P.reaper){P.reaper=false;se('holy');msg('十字架の力で死神が消滅した！')}
 }
-const actKey=()=>GA.touch.pick('SPACE','「拾う・置く」');
+const actKey=()=>GA.touch.pick('SPACE','「拾う・置く」','A ');
 function actionKey(){
   if(P.fly>0)return false;
   const tx=P.x+P.fx,ty=P.y+P.fy;
@@ -1249,7 +1333,7 @@ function update(dt){
   if(G.breath){G.breath.t-=dt;if(G.breath.t<=0)G.breath=null}
   if(P.warpT>0){P.warpT-=dt;if(P.warpT<=0){P.warpT=0;const t=P.warpTo;P.x=t%G.W;P.y=Math.floor(t/G.W);P.ind=0;se('warp');msg('ワープした');P.cd=150}return}
   const [dx,dy]=inputDir();
-  if((dx||dy)&&P.cd<=0){const diag=dx&&dy;if(!diag||knows('DIAG')||P.fly>0){P.slideMs=0;if(tryMove(dx,dy)){P.cd=Math.max(110,P.slideMs);endTurn();if(state!=='play')return}else P.cd=60}}
+  if((dx||dy)&&P.cd<=0){const diag=dx&&dy;if(!diag||knows('DIAG')||P.fly>0){P.slideMs=0;if(tryMove(dx,dy)){P.cd=Math.max(110,P.slideMs)+Math.max(P.cd,-dt);endTurn();if(state!=='play')return}else P.cd=60}}
   P.ind+=dt;if(P.ind>=IND_MS){endTurn();if(state!=='play')return}
   ghostT+=dt;if(ghostT>=160){ghostT=0;if(ghostsOn())for(const g of G.ghosts)ghostStep(g)}
   for(const k of G.kicks.slice()){k.T+=dt;if(k.T>=k.dur)G.kicks.splice(G.kicks.indexOf(k),1)}
@@ -1512,9 +1596,9 @@ function render(now){
     const pulse=.75+.25*Math.sin(now/260);
     const gr=ctx.createRadialGradient(PX/2,VH*TS/2,60,PX/2,VH*TS/2,360);gr.addColorStop(0,'rgba(120,0,0,.15)');gr.addColorStop(.6,`rgba(170,0,0,${.45*pulse})`);gr.addColorStop(1,`rgba(220,10,10,${.85*pulse})`);
     ctx.fillStyle=gr;ctx.fillRect(0,0,PX,VH*TS);
-    win(40,118,PX-80,124,.94,true);txt('GAME OVER',PX/2,178,'#ffe2dc',32,'center',800);txt(`HIT POINT が尽きた…　${GA.touch.pick('RETURN で','下のボタンで')}タイトルへ`,PX/2,214,'#fff',13,'center')}
+    win(40,118,PX-80,124,.94,true);txt('GAME OVER',PX/2,178,'#ffe2dc',32,'center',800);txt(`HIT POINT が尽きた…　${GA.touch.pick('RETURN で','下のボタンで','A で')}タイトルへ`,PX/2,214,'#fff',13,'center')}
   if(state==='clear'&&phaseNo(G.n)===PHASES)return drawEnding(now);
-  if(state==='clear')overlay(`${phaseLabel(G.n)} CLEAR!!`,'#ffe066',`4つの王冠を持ち帰った！　${GA.touch.pick('RETURN で次','次')}のフェイズへ（能力は初期状態に戻る）`);
+  if(state==='clear')overlay(`${phaseLabel(G.n)} CLEAR!!`,'#ffe066',`4つの王冠を持ち帰った！　${GA.touch.pick('RETURN で次','次','A で次')}のフェイズへ（能力は初期状態に戻る）`);
   if(state==='pause')drawPause()}
 // 恩恵が5つ以上なら、一覧を広く取るために PAUSE の枠を上へ寄せる
 function drawPause(){const many=Object.keys(G.boons.got).length>4;
@@ -1598,7 +1682,7 @@ function drawBoon(now){const o=boonOffer(),cw=178,gap=12,x0=(PX-(cw*o.length+gap
     txt(String(i+1),x+14,y+24,'#ffe066',12);txt(b.kind,x+cw-14,y+24,'#aab8ff',11,'right',500);
     spr(b.icon,c-20,y+26,40);txt(b.name,c,y+92,on?'#fff':'#c8d0f0',17,'center',800);
     b.desc.forEach((l,j)=>txt(l,c,y+120+j*19,on?'#fff4c0':'#aab4e0',12,'center',500))});
-  txt(GA.touch.pick('←→ 選択　RETURN 決定','カードをタップして選び、もう一度タップで決定')+'　　効き目はこの面の間だけ',PX/2,328,'#c8d0f0',12,'center',500)}
+  txt(GA.touch.pick('←→ 選択　RETURN 決定','カードをタップして選び、もう一度タップで決定','十字キー 選択　A 決定')+'　　効き目はこの面の間だけ',PX/2,328,'#c8d0f0',12,'center',500)}
 // ポーズ画面：面の異変と、得た恩恵の一覧
 function drawBoonList(top){const got=BOONS.filter(b=>b.id in G.boons.got),a=G.anomalies.length>0;if(!got.length&&!a)return;
   win(40,top,PX-80,356-top);const y0=top+(a?(top>200?34:40):19);
@@ -1630,7 +1714,7 @@ function drawMenu(){
   SPELLS.forEach((s,i)=>{const y=94+i*24,ok=P.exp>=s.exp;
     if(i===menuSel){const gr=ctx.createLinearGradient(184,0,416,0);gr.addColorStop(0,'rgba(255,255,255,.28)');gr.addColorStop(1,'rgba(255,255,255,.04)');ctx.fillStyle=gr;rr(182,y-16,236,22,4);ctx.fill();txt('▶',186,y,'#ffe066',11)}
     txt(ok?s.id:'？？？？？',200,y,ok&&!b?'#fff':'#7d86b0',14);txt(GA.touch.pick(s.k,''),312,y,'#ffe066',13,'center');txt(String(s.exp),410,y,'#aab8ff',11,'right',500)});
-  txt(GA.touch.pick('↑↓ 選択　RETURN 決定　P 戻る','タップして選び、もう一度タップで使う'),300,312,'#c8d0f0',11,'center',500)}
+  txt(GA.touch.pick('↑↓ 選択　RETURN 決定　P 戻る','タップして選び、もう一度タップで使う','十字キー 選択　A 使う　B 戻る'),300,312,'#c8d0f0',11,'center',500)}
 function bar(x,y,w,v,c1,c2){ctx.fillStyle='rgba(0,0,0,.5)';rr(x,y,w,5,2.5);ctx.fill();const gr=ctx.createLinearGradient(0,y,0,y+5);gr.addColorStop(0,c1);gr.addColorStop(1,c2);ctx.fillStyle=gr;rr(x,y,Math.max(3,w*Math.min(1,v)),5,2.5);ctx.fill()}
 function drawPanel(now){
   const x=PX;const bg=ctx.createLinearGradient(x,0,x+200,0);bg.addColorStop(0,'#090b1c');bg.addColorStop(1,'#0d1028');ctx.fillStyle=bg;ctx.fillRect(x,0,200,400);
@@ -1667,13 +1751,13 @@ function drawTitle(now){
   ctx.shadowColor='rgba(255,120,40,.55)';ctx.shadowBlur=24;ctx.lineJoin='round';ctx.lineWidth=7;ctx.strokeStyle='#2a0c06';ctx.strokeText('CROWN LABYRINTH',400,112);ctx.shadowBlur=0;
   const gg=ctx.createLinearGradient(0,60,0,114);gg.addColorStop(0,'#fff6c8');gg.addColorStop(.45,'#ffcf4a');gg.addColorStop(.55,'#d9861c');gg.addColorStop(1,'#ffd35a');ctx.fillStyle=gg;ctx.fillText('CROWN LABYRINTH',400,112);
   ctx.font=`700 22px ${UF}`;ctx.fillStyle='#f0c8ff';ctx.shadowColor='rgba(220,100,255,.7)';ctx.shadowBlur=12;ctx.fillText('王冠の迷宮',400,148);ctx.restore();
-  if(hasSuspend())txt(GA.touch.pick('C：続きから　　RETURN：はじめから','下のボタンで「続きから」か「はじめから」'),400,190,'#fff4c0',16,'center',800);
-  else if(Math.floor(now/600)%2)txt(GA.touch.pick('PUSH RETURN KEY','TAP TO START'),400,190,'#fff4c0',16,'center',800);
+  if(hasSuspend())txt(GA.touch.pick('C：続きから　　RETURN：はじめから','下のボタンで「続きから」か「はじめから」','A：続きから'),400,190,'#fff4c0',16,'center',800);
+  else if(Math.floor(now/600)%2)txt(GA.touch.pick('PUSH RETURN KEY','TAP TO START','PUSH A'),400,190,'#fff4c0',16,'center',800);
   txt(GA.touch.pick(`E：モード切替［${MODE().name}］`+(hasSave()?'　V：SAVE の記録から再開':''),`モード：${MODE().name}`),400,214,'#d8dcf4',12.5,'center',500);
   win(100,226,600,96,.82);
   const cols=[['J','JUMP'],['R','RETURN'],['M','MAP'],['C','BREAK'],['X','KICK'],['Z','FREEZE'],['L','FLASH'],['F','FLY']];
   cols.forEach(([k,n],i)=>{const cx=128+(i%5)*112,cy=254+Math.floor(i/5)*22;txt(GA.touch.pick(k,'◆'),cx,cy,'#ffe066',13,'left',800);txt(n,cx+16,cy,'#e6e9f8',12.5,'left',500)});
-  txt(GA.touch.pick('テンキー：移動　SPACE：拾う・置く・宝箱　RETURN：魔法一覧　S：SAVE　P：ポーズ','左の方向パッド：移動・攻撃　　右のボタン：拾う・置く・宝箱、魔法'),400,306,'#aab8ff',11.5,'center',500);
+  txt(GA.touch.pick('テンキー：移動　SPACE：拾う・置く・宝箱　RETURN：魔法一覧　S：SAVE　P：ポーズ','左の方向パッド：移動・攻撃　　右のボタン：拾う・置く・宝箱、魔法','十字キー：移動・攻撃　　A：拾う・置く・宝箱　　B：魔法一覧　　P：ポーズ'),400,306,'#aab8ff',11.5,'center',500);
   const off=(now/40)%900;for(let i=0;i<10;i++){const X=((off+i*42)%900)-60;spr('m'+((i*3+Math.floor(now/3000))%32),X,336+Math.abs(Math.sin(now/180+i))*-4,24)}
 }
 </script>
@@ -1701,8 +1785,17 @@ function touchTap(u,v){const x=u*800,y=v*400;
   if(state==='boon'){const n=boonOffer().length,w=178*n+12*(n-1),i=Math.floor((x-(PX-w)/2)/190);
     if(i<0||i>=n||y<100||y>300)return null;if(i===boonSel)return 'Enter';boonSel=i}
   return null}
-function initControls(){GA.touch.init({canvas:cv,ratio:2,layout:touchLayout,unlock:initAudio,tap:touchTap,
-  dirs:()=>state==='play'&&(knows('DIAG')||P.fly>0)?8:4,padMode:()=>state==='play'?'hold':'repeat'})}
+const knowsDiag=()=>state==='play'&&(knows('DIAG')||P.fly>0);
+const wallAt=(dx,dy)=>{const t=tile(wx(P.x+dx),P.y+dy);return P.fly>0?t===1:t===1||t===4||(t===2&&!(P.hold&&P.hold.t==='ring'))};
+const ARROW_DIR={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]};
+// ゲームパッド・携帯ゲーム機：A 拾う・置く・決定、B 魔法・戻る。A で始めるとき、中断の記録があれば消さずに続きから
+const confirmKey=()=>state==='play'?'Space':state==='title'&&hasSuspend()?'KeyC':state==='pause'?'KeyP':'Enter';
+const backKey=()=>state==='play'?'Enter':'KeyP';
+function padButtons(){const a=confirmKey(),b=backKey();
+  return state==='title'?{0:a,2:'KeyE',3:'Enter',9:a}:state==='pause'?{0:a,1:b,2:'KeyS',3:'KeyQ',9:'KeyP'}:state==='clear'?{0:a,3:'KeyQ',9:a}:{0:a,1:b,2:a,9:state==='play'?'KeyP':a}}
+function initControls(){GA.gamepad.init({buttons:padButtons,keys:()=>({Enter:confirmKey(),Escape:backKey()}),dirs:()=>knowsDiag()?8:4});
+  GA.touch.init({canvas:cv,ratio:2,layout:touchLayout,unlock:initAudio,tap:touchTap,blocked:c=>state==='play'&&wallAt(...(ARROW_DIR[c]||NUM[c])),
+  dirs:()=>knowsDiag()?8:4,padMode:()=>state==='play'?'hold':'repeat'})}
 </script>
 <script>
 'use strict';
@@ -1723,7 +1816,7 @@ const titleBtn=document.getElementById('titleBtn');
 titleBtn.addEventListener('click',()=>{for(const k in keys)keys[k]=false;initAudio();toTitle();titleBtn.blur();cv.focus()});
 function doTurnAction(ok){if(ok){P.cd=110;endTurn()}}
 addEventListener('keydown',e=>{
-  initAudio();const c=e.code;
+  initAudio();const c=GA.gamepad.code(e);if(c!==e.code)e.preventDefault();
   if(c.startsWith('Arrow')||c==='Space'||c.startsWith('Numpad')||c==='Enter')e.preventDefault();
   if(c==='ArrowLeft'||c==='ArrowRight')lastAxis='h';if(c==='ArrowUp'||c==='ArrowDown')lastAxis='v';
   const first=!keys[c];keys[c]=true;if(!first)return;
@@ -1750,7 +1843,7 @@ addEventListener('keydown',e=>{
     if(c==='Space'){doTurnAction(actionKey());return}
     if(c==='Enter'||c==='NumpadEnter'){if(P.mp<1&&!freeReturn()){msg('魔法のツボを持っていないと魔法は使えない');se('ng');return}state='menu';return}
     if(SK[c])doTurnAction(cast(SK[c]))}});
-addEventListener('keyup',e=>{keys[e.code]=false});
+addEventListener('keyup',e=>{keys[GA.gamepad.code(e)]=false});
 addEventListener('blur',()=>{for(const k in keys)keys[k]=false});
 cv.addEventListener('pointerdown',()=>{cv.focus();initAudio();if(state==='title'&&!hasSuspend())newGame()});   // 中断の記録があるときは、クリックだけで消してしまわない
 
